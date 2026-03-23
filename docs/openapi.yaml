@@ -1,0 +1,1586 @@
+openapi: 3.0.3
+
+info:
+  title: PingMe Layer 2 Web Service API
+  version: "1.0.0"
+  license:
+    name: Proprietary
+    url: https://pingme.xyz
+  description: |
+    ## Overview
+    PingMe is a **decentralized, trustless, self-custodial** crypto wallet backed by smart contracts on the Monad L2 network.
+    This web service is a **gas-free relay layer** — it submits on-chain transactions on behalf of users,
+    abstracting away gas fees, commit–reveal staking, and nonce management.
+
+    ### Primary Consumers
+    - PingMe mobile apps (iOS / Android)
+    - Third-party integrators via this public API
+
+    ---
+
+    ## Cryptographic Concepts
+
+    ### Identity Salt (`salt`)
+    `hash(email + password)` — the user's identity anchor. Stored on-chain as an iteration counter.
+    Each spend operation advances the salt, preventing replay attacks.
+
+    ### Commitment (`commitment`)
+    `hash(hash(email + password + currentSalt))` — double-hashed balance key.
+    Used as the pseudonymous identifier for the user's balance.
+
+    ### Proof (`proof`)
+    `hash(email + password + currentSalt)` — the single-use spending key.
+    After use, the salt advances and `proof` is invalidated.
+
+    ### Next Commitment (`next_commitment`)
+    `hash(hash(email + password + nextSalt))` — the commitment after the salt advances.
+    Every write operation that spends from a balance requires a `next_commitment` to rebind the balance.
+
+    ### Lockbox Commitment (`lockbox_commitment`)
+    A double-hashed one-time key that secures a temporary lockbox.
+    The recipient must know the pre-image to claim it.
+
+    ### Commit–Reveal Scheme
+    All write operations require a prior `commit()` call (handled by this service).
+    The service pays `N × COMMIT_STAKE` (in MON) and is refunded automatically on success.
+    A commit expires after `COMMIT_DURATION` blocks (~24 seconds on Monad).
+
+    ### Hex Encoding
+    All `bytes32` values are encoded as **66-character hex strings** (`0x` followed by 64 hex digits).
+    All `bytes16` values are **34-character hex strings**.
+    All `bytes12` values are **26-character hex strings**.
+
+    ---
+
+    ## Servers
+    
+servers:
+  - url: https://api.staging.pingme.xyz
+    description: "Staging"
+  - url: https://api.pingme.xyz
+    description: "Production"
+
+security: []
+
+tags:
+  - name: Query
+    description: Read-only queries — no on-chain transaction, no commit required
+  - name: Balance
+    description: Balance lifecycle — create, retrieve, and query pseudonymous balances
+  - name: Lockbox
+    description: Lockbox operations — send, claim, and reclaim temporary fund transfers
+  - name: Withdraw
+    description: Withdraw and transfer operations from a pseudonymous balance
+  - name: Commit
+    description: Commit–reveal scheme helpers
+  - name: Recovery
+    description: Recovery Vault — encrypted password backup and recovery
+  - name: RedPocket
+    description: Red Pocket bundle creation and claiming (redpocket.pingme.xyz)
+
+paths:
+
+  # ─────────────────────────────────────────
+  # QUERY ENDPOINTS
+  # ─────────────────────────────────────────
+
+  /pm_get_globals:
+    get:
+      tags: [Query]
+      summary: Get global contract parameters
+      description: |
+        Returns the global configuration of the CryptoDrop contract:
+        supported token list, minimum amounts, commit parameters, and contract addresses.
+      operationId: getGlobals
+      responses:
+        "200":
+          description: Global contract parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GlobalsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_has_salt:
+    get:
+      tags: [Query]
+      summary: Check if an identity salt exists
+      description: |
+        Returns whether a given identity salt (`hash(email + password)`) is registered on-chain.
+        Use this to determine whether a user account exists before attempting balance operations.
+      operationId: hasSalt
+      parameters:
+        - name: salt
+          in: query
+          required: true
+          description: "Identity salt: `hash(email + password)`. Hex-encoded bytes32."
+          schema:
+            $ref: "#/components/schemas/Bytes32Hex"
+      responses:
+        "200":
+          description: Salt existence result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HasSaltResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_get_current_salt:
+    get:
+      tags: [Query]
+      summary: Get the current evolved identity salt
+      description: |
+        Returns the current identity salt after applying all iterations.
+        Computed as `keccak256(salt || GLOBAL_SALT)` repeated `(iteration - 1)` times.
+
+        > ⚠️ **Warning:** Gas cost is unbounded (proportional to iteration count).
+        > This endpoint is served off-chain by the web service.
+      operationId: getCurrentSalt
+      parameters:
+        - name: salt
+          in: query
+          required: true
+          description: "Base identity salt: `hash(email + password)`. Hex-encoded bytes32."
+          schema:
+            $ref: "#/components/schemas/Bytes32Hex"
+      responses:
+        "200":
+          description: Current evolved salt
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CurrentSaltResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/SaltNotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_has_balance:
+    get:
+      tags: [Query]
+      summary: Check if a balance exists
+      description: Returns whether a balance record exists for the given commitment.
+      operationId: hasBalance
+      parameters:
+        - name: commitment
+          in: query
+          required: true
+          description: "Balance commitment: `hash(hash(email + password + currentSalt))`. Hex-encoded bytes32."
+          schema:
+            $ref: "#/components/schemas/Bytes32Hex"
+      responses:
+        "200":
+          description: Balance existence result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HasBalanceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_get_balance:
+    post:
+      tags: [Query]
+      summary: Get balance amounts for a commitment
+      description: |
+        Returns the token balances and last update timestamp for the given commitment.
+        The commitment must be the **current** (most recently advanced) commitment for its root.
+        Reverts with `InvalidCommitment` if an outdated commitment is provided.
+      operationId: getBalance
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommitmentRequest"
+      responses:
+        "200":
+          description: Balance data
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BalanceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/BalanceNotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_get_events:
+    post:
+      tags: [Query]
+      summary: Get on-chain events for a commitment
+      description: |
+        Returns the history of on-chain `EVENT` log entries associated with the given commitment.
+        Includes actions such as `Claim`, `Send`, `Withdraw`, `ChangePassword`, etc.
+      operationId: getEvents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommitmentRequest"
+      responses:
+        "200":
+          description: List of on-chain events
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EventsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_get_forwarder:
+    get:
+      tags: [Query]
+      summary: Get the deterministic forwarder address for a commitment
+      description: |
+        Returns the deterministic EIP-1167 clone address of the Forwarder contract for a given commitment.
+        Users can send ERC-20 tokens directly to this address (e.g., from a CEX withdrawal).
+        Call `pm_retrieve` afterwards to sweep those tokens into the pseudonymous balance.
+      operationId: getForwarder
+      parameters:
+        - name: commitment
+          in: query
+          required: true
+          description: "Balance commitment (current or any ancestor). Hex-encoded bytes32."
+          schema:
+            $ref: "#/components/schemas/Bytes32Hex"
+      responses:
+        "200":
+          description: Forwarder address
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForwarderResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/InvalidCommitment"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_get_forwarder_balance:
+    post:
+      tags: [Query]
+      summary: Get token balances held by a forwarder
+      description: |
+        Returns the ERC-20 token balances currently held by the given forwarder address.
+        These are funds pending retrieval — call `pm_retrieve` to sweep them into the balance.
+
+        > ⚠️ **The `forwarder` address must be EIP-55 checksummed** (mixed-case).
+        > Use the address returned by `pm_get_forwarder` directly — do not lowercase it.
+      operationId: getForwarderBalance
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ForwarderRequest"
+      responses:
+        "200":
+          description: Forwarder token balances
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForwarderBalanceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_get_lockbox:
+    post:
+      tags: [Query]
+      summary: Get lockbox details
+      description: |
+        Returns the full details of a lockbox identified by its commitment.
+        Includes amount, token, sender, creation time, unlock time, and current status.
+      operationId: getLockbox
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LockboxCommitmentRequest"
+      responses:
+        "200":
+          description: Lockbox data
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LockboxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/LockboxNotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_get_commit_state:
+    post:
+      tags: [Commit]
+      summary: Get commit state for up to 3 hashed values
+      description: |
+        Returns the combined commit state for up to 3 pre-hashed commitment values.
+
+        | State | Meaning |
+        |-------|---------|
+        | `Open` (0) | No active commits — safe to proceed |
+        | `Valid` (1) | All provided values have a valid commit from this caller |
+        | `Invalid` (2) | Mixed state — some expired, some from a different caller |
+
+        Only `ct1` is required. Pass `null` or omit `ct2`/`ct3` for 1- or 2-value checks.
+      operationId: getCommitState
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommitStateRequest"
+      responses:
+        "200":
+          description: Commit state result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitStateResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_commit:
+    post:
+      tags: [Commit]
+      summary: Submit commit hashes (gas-free via service)
+      description: |
+        Submits up to 3 hashed values to the commit–reveal scheme on-chain.
+        The service pays `N × COMMIT_STAKE` MON on the caller's behalf.
+
+        Each hash must be `keccak256(protectedValue || GLOBAL_SALT)`.
+
+        The commit expires after `COMMIT_DURATION` blocks (~24 seconds on Monad).
+
+        > **Note:** The service automatically calls this before all write operations.
+        > Third-party integrators should not need to call this directly.
+      operationId: commit
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommitStateRequest"
+      responses:
+        "200":
+          description: Transaction submitted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/AdminPaused"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_claim:
+    post:
+      tags: [Lockbox]
+      summary: Claim a lockbox into a pseudonymous balance
+      description: |
+        Claims the funds from an open lockbox and credits them to the caller's pseudonymous balance.
+        Creates a new balance if none exists for the given `commitment`.
+
+        **Preconditions:**
+        - The lockbox must be `Open` and not yet expired (`block.timestamp < unlockTime`)
+        - A valid commit must exist for `hash(proof)`, `hash(salt)`, and `hash(commitment)`
+        - `proof` must be the pre-image of the lockbox commitment: `hash(email + passphrase + lockboxSalt)`
+        - `salt` is the identity salt: `hash(email + password)`
+        - `commitment` is `hash(hash(email + password + currentSalt))`
+      operationId: claim
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClaimRequest"
+      responses:
+        "200":
+          description: Lockbox claimed successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/LockboxNotFound"
+        "409":
+          $ref: "#/components/responses/LockboxNotOpen"
+        "410":
+          $ref: "#/components/responses/LockboxExpired"
+        "422":
+          $ref: "#/components/responses/MinAmount"
+        "503":
+          $ref: "#/components/responses/AdminPaused"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_retrieve:
+    post:
+      tags: [Balance]
+      summary: Sweep forwarder funds into pseudonymous balance
+      description: |
+        Triggers the Forwarder contract to release any ERC-20 tokens it holds
+        into the pseudonymous balance associated with the given commitment.
+
+        Use this after a user sends tokens directly to their forwarder address (e.g., from a CEX).
+        Only tokens meeting `MIN_AMOUNT` are swept; others are silently skipped.
+      operationId: retrieve
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommitmentRequest"
+      responses:
+        "200":
+          description: Retrieve completed (may be no-op if forwarder is empty)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/ForwarderNotFound"
+        "503":
+          $ref: "#/components/responses/AdminPaused"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_change_password:
+    post:
+      tags: [Balance]
+      summary: Change password and rebind balance to new commitment
+      description: |
+        Changes the user's password by migrating their balance from the current commitment
+        to a new one derived from the new password.
+
+        **Preconditions (commits required):**
+        - `hash(proof)` — current spending key
+        - `hash(next_salt)` — new identity salt
+        - `hash(next_commitment)` — new balance commitment
+
+        **Parameter derivation:**
+        - `proof` = `hash(email + currentPassword + currentSalt)`
+        - `next_salt` = `hash(email + newPassword)`
+        - `next_commitment` = `hash(hash(email + newPassword + nextSalt))`
+      operationId: changePassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangePasswordRequest"
+      responses:
+        "200":
+          description: Password changed successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/BalanceNotFound"
+        "409":
+          $ref: "#/components/responses/SaltOrBalanceConflict"
+        "503":
+          $ref: "#/components/responses/AdminPaused"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_reclaim:
+    post:
+      tags: [Lockbox]
+      summary: Reclaim an expired lockbox
+      description: |
+        Returns the funds from an expired lockbox back to the original sender.
+
+        If the sender was a pseudonymous balance (i.e., sent via `pm_withdraw_and_send`),
+        funds are re-credited to that balance. If the sender was an external wallet address,
+        funds are transferred back to that address.
+
+        **Precondition:** `block.timestamp >= unlockTime`
+      operationId: reclaim
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LockboxCommitmentRequest"
+      responses:
+        "200":
+          description: Lockbox reclaimed successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/LockboxNotFound"
+        "409":
+          $ref: "#/components/responses/LockboxNotOpen"
+        "503":
+          $ref: "#/components/responses/AdminPaused"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_withdraw:
+    post:
+      tags: [Withdraw]
+      summary: Withdraw from pseudonymous balance to an external address
+      description: |
+        Withdraws a specified token amount from the user's pseudonymous balance
+        to a target EVM wallet address.
+
+        **Preconditions (commits required):**
+        - `hash(proof)` — current spending key
+        - `hash(next_commitment)` — next balance commitment
+
+        **Parameter derivation:**
+        - `proof` = `hash(email + password + currentSalt)`
+        - `next_commitment` = `hash(hash(email + password + nextSalt))`
+
+        > The salt advances automatically on-chain. Do not reuse `next_commitment`.
+      operationId: withdraw
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WithdrawRequest"
+      responses:
+        "200":
+          description: Withdrawal successful
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/BalanceNotFound"
+        "422":
+          $ref: "#/components/responses/InsufficientBalance"
+        "503":
+          $ref: "#/components/responses/AdminPaused"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_withdraw_and_deposit:
+    post:
+      tags: [Withdraw]
+      summary: Withdraw from one balance and deposit into another
+      description: |
+        Atomically withdraws from the sender's pseudonymous balance and credits
+        another pseudonymous balance. The recipient's `commitment` may be outdated —
+        the contract resolves it to the current commitment via the commitment chain.
+
+        This is the primary mechanism for **peer-to-peer transfers** between PingMe users
+        when both users are online.
+
+        **Preconditions (commits required):**
+        - `hash(proof)` — sender's current spending key
+        - `hash(next_commitment)` — sender's next balance commitment
+      operationId: withdrawAndDeposit
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WithdrawAndDepositRequest"
+      responses:
+        "200":
+          description: Transfer successful
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/BalanceNotFound"
+        "422":
+          $ref: "#/components/responses/InsufficientBalance"
+        "503":
+          $ref: "#/components/responses/AdminPaused"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_withdraw_and_send:
+    post:
+      tags: [Withdraw]
+      summary: Withdraw and place into a lockbox for asynchronous transfer
+      description: |
+        Atomically withdraws from the sender's pseudonymous balance and creates a lockbox
+        for the recipient to claim. This is the primary mechanism for **asynchronous transfers**
+        where the recipient may not be online.
+
+        The recipient claims the lockbox via `pm_claim`. If unclaimed before `duration` seconds,
+        the sender can reclaim via `pm_reclaim`.
+
+        **Preconditions (commits required):**
+        - `hash(proof)` — sender's current spending key
+        - `hash(next_commitment)` — sender's next commitment
+        - `hash(lockbox_commitment)` — one-time lockbox key
+      operationId: withdrawAndSend
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WithdrawAndSendRequest"
+      responses:
+        "200":
+          description: Lockbox created successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/BalanceNotFound"
+        "422":
+          $ref: "#/components/responses/InsufficientBalance"
+        "503":
+          $ref: "#/components/responses/AdminPaused"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /recovery/initialize:
+    post:
+      tags: [Recovery]
+      summary: Initialize a recovery vault
+      description: |
+        Creates a new recovery vault entry binding a balance commitment to an encrypted
+        password backup. All encryption is performed **client-side** using:
+        - **KEM:** X25519 + HKDF-SHA256 (key encapsulation)
+        - **AEAD:** AES-GCM-256 (authenticated encryption)
+
+        The contract stores only opaque ciphertexts — the server never sees the plaintext password.
+
+        **Client-side steps:**
+        1. Derive `recoveryPk` / `recoverySk` from recovery code via HKDF
+        2. Generate ephemeral X25519 keypair
+        3. KEM encapsulate → shared secret + `ctKem` (ephemeral public key)
+        4. HKDF-derive AES key from shared secret
+        5. AES-GCM-256 encrypt padded password → `ct`, `tag`, `nonce`
+      operationId: initializeVault
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InitializeVaultRequest"
+      responses:
+        "200":
+          description: Vault initialized successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/VaultConflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /recovery/get_vault_record:
+    post:
+      tags: [Recovery]
+      summary: Get vault record by recovery public key
+      description: |
+        Retrieves the encrypted vault record for a given recovery public key.
+        Used during account recovery to obtain the ciphertext needed for decryption.
+        The caller decrypts the record client-side using their `recoverySk`.
+      operationId: getVaultRecord
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecoveryPkRequest"
+      responses:
+        "200":
+          description: Vault record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VaultRecordResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/VaultNotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /recovery/change_password:
+    post:
+      tags: [Recovery]
+      summary: Update vault ciphertext after password change
+      description: |
+        Updates the recovery vault with a new encrypted password after a `pm_change_password` call.
+        Rebinds the vault entry from the old commitment to a new one and increments the version.
+
+        Must be called after `pm_change_password` to keep the recovery vault in sync.
+
+        **Preconditions (commits required):**
+        - `hash(proof)` and `hash(newCommitment)` — handled by the service
+      operationId: changeRecoveryPassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeRecoveryPasswordRequest"
+      responses:
+        "200":
+          description: Recovery vault updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/VaultNotFound"
+        "409":
+          $ref: "#/components/responses/VaultConflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /recovery/get_recovery_pk:
+    post:
+      tags: [Recovery]
+      summary: Get recovery public key by commitment
+      description: |
+        Returns the `recoveryPk` bound to the given commitment.
+        Used to look up the recovery public key before fetching the vault record.
+      operationId: getRecoveryPk
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommitmentRequest"
+      responses:
+        "200":
+          description: Recovery public key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryPkResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/VaultNotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_create_bundle:
+    post:
+      tags: [RedPocket]
+      summary: Create a Red Pocket bundle
+      description: |
+        Creates a Red Pocket bundle — a fixed-quantity set of lockboxes funded
+        by withdrawing from the sender's pseudonymous balance.
+
+        **Idempotency:** Supply a unique `client_request_id` (UUID v4) per request.
+        Retrying with the same ID returns the original result without creating a duplicate.
+
+        **Preconditions (commits required):**
+        - `hash(proof)` and `hash(next_commitment)` — handled by the service
+      operationId: createBundle
+      servers:
+        - url: https://redpocket.staging.pingme.xyz
+          description: "RedPocket Staging 🛠️ (use for testing)"
+        - url: https://redpocket.pingme.xyz
+          description: "RedPocket Production ⚠️ (live data)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBundleRequest"
+      responses:
+        "200":
+          description: Bundle created successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateBundleResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/BalanceNotFound"
+        "422":
+          $ref: "#/components/responses/InsufficientBalance"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_claim_bundle:
+    post:
+      tags: [RedPocket]
+      summary: Claim one slot from a Red Pocket bundle
+      description: |
+        Claims one available lockbox slot from a Red Pocket bundle.
+        The caller provides their identity (`salt`, `commitment`) and `username`.
+
+        Each `username` can only claim once per bundle.
+        Claiming credits the slot amount into the caller's pseudonymous balance.
+      operationId: claimBundle
+      servers:
+        - url: https://redpocket.staging.pingme.xyz
+          description: "RedPocket Staging 🛠️ (use for testing)"
+        - url: https://redpocket.pingme.xyz
+          description: "RedPocket Production ⚠️ (live data)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClaimBundleRequest"
+      responses:
+        "200":
+          description: Bundle slot claimed successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TxResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/BundleNotFound"
+        "409":
+          $ref: "#/components/responses/BundleConflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pm_get_bundle_status:
+    post:
+      tags: [RedPocket]
+      summary: Get Red Pocket bundle status
+      description: |
+        Returns the current status of a Red Pocket bundle, including claimed slots,
+        remaining slots, and per-claim details.
+      operationId: getBundleStatus
+      servers:
+        - url: https://redpocket.staging.pingme.xyz
+          description: "RedPocket Staging 🛠️ (use for testing)"
+        - url: https://redpocket.pingme.xyz
+          description: "RedPocket Production ⚠️ (live data)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BundleUuidRequest"
+      responses:
+        "200":
+          description: Bundle status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BundleStatusResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/BundleNotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+# ─────────────────────────────────────────
+# COMPONENTS
+# ─────────────────────────────────────────
+
+components:
+  schemas:
+
+    Bytes32Hex:
+      type: string
+      pattern: "^0x[0-9a-fA-F]{64}$"
+      example: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      description: "Hex-encoded bytes32 value (0x + 64 hex characters)"
+
+    Bytes16Hex:
+      type: string
+      pattern: "^0x[0-9a-fA-F]{32}$"
+      example: "0x00000000000000000000000000000001"
+      description: "Hex-encoded bytes16 value (0x + 32 hex characters). Used for AES-GCM tag."
+
+    Bytes12Hex:
+      type: string
+      pattern: "^0x[0-9a-fA-F]{24}$"
+      example: "0x000000000000000000000001"
+      description: "Hex-encoded bytes12 value (0x + 24 hex characters). Used for AES-GCM nonce."
+
+    AddressHex:
+      type: string
+      pattern: "^0x[0-9a-fA-F]{40}$"
+      example: "0x754704Bc059F8C67012fEd69BC8A327a5aafb603"
+      description: "EVM address (0x + 40 hex characters)"
+
+    TokenAddress:
+      type: string
+      pattern: "^0x[0-9a-fA-F]{40}$"
+      description: "ERC-20 token contract address. Must be in the contract's supported token list."
+      example: "0x754704Bc059F8C67012fEd69BC8A327a5aafb603"
+
+    AmountString:
+      type: string
+      pattern: "^[0-9]+$"
+      description: |
+        Token amount as a decimal string in the token's smallest unit (e.g., USDC uses 6 decimals).
+        Minimum value: `MIN_AMOUNT` (default: 100000 = $0.10 USDC).
+      example: "5000000"
+
+    DurationInt:
+      type: integer
+      format: int32
+      minimum: 60
+      description: |
+        Lockbox duration in **seconds**. Minimum: `MIN_DURATION` (default: 60).
+        After this duration, the sender can reclaim the lockbox via `pm_reclaim`.
+      example: 3600
+
+    CommitmentRequest:
+      type: object
+      required: [commitment]
+      properties:
+        commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Balance commitment: hash(hash(email + password + currentSalt))"
+
+    LockboxCommitmentRequest:
+      type: object
+      required: [lockbox_commitment]
+      properties:
+        lockbox_commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Double-hashed one-time lockbox commitment"
+
+    ForwarderRequest:
+      type: object
+      required: [forwarder]
+      properties:
+        forwarder:
+          $ref: "#/components/schemas/AddressHex"
+          description: "Forwarder contract address (obtained from pm_get_forwarder). Must be EIP-55 checksummed."
+
+    CommitStateRequest:
+      type: object
+      required: [ct1]
+      properties:
+        ct1:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "hash(protectedValue1 || GLOBAL_SALT)"
+        ct2:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "hash(protectedValue2 || GLOBAL_SALT). Optional."
+          nullable: true
+        ct3:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "hash(protectedValue3 || GLOBAL_SALT). Optional."
+          nullable: true
+
+    ClaimRequest:
+      type: object
+      required: [proof, salt, commitment]
+      properties:
+        proof:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Pre-image of lockbox commitment: hash(email + passphrase + lockboxSalt)"
+        salt:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Identity salt: hash(email + password)"
+        commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Balance commitment to credit: hash(hash(email + password + currentSalt))"
+
+    ChangePasswordRequest:
+      type: object
+      required: [proof, next_salt, next_commitment]
+      properties:
+        proof:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Current spending key: hash(email + currentPassword + currentSalt)"
+        next_salt:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "New identity salt: hash(email + newPassword)"
+        next_commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "New balance commitment: hash(hash(email + newPassword + nextSalt))"
+
+    WithdrawRequest:
+      type: object
+      required: [token, amount, proof, next_commitment, recipient]
+      properties:
+        token:
+          $ref: "#/components/schemas/TokenAddress"
+        amount:
+          $ref: "#/components/schemas/AmountString"
+        proof:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Spending key: hash(email + password + currentSalt)"
+        next_commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Next balance commitment: hash(hash(email + password + nextSalt))"
+        recipient:
+          $ref: "#/components/schemas/AddressHex"
+          description: "EVM address to receive the withdrawn tokens. Must not be zero address."
+
+    WithdrawAndDepositRequest:
+      type: object
+      required: [token, amount, proof, next_commitment, commitment]
+      properties:
+        token:
+          $ref: "#/components/schemas/TokenAddress"
+        amount:
+          $ref: "#/components/schemas/AmountString"
+        proof:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Sender's spending key: hash(email + password + currentSalt)"
+        next_commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Sender's next commitment: hash(hash(email + password + nextSalt))"
+        commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Recipient's balance commitment. May be outdated — the contract resolves it via the commitment chain."
+
+    WithdrawAndSendRequest:
+      type: object
+      required: [token, amount, proof, next_commitment, duration, lockbox_commitment]
+      properties:
+        token:
+          $ref: "#/components/schemas/TokenAddress"
+        amount:
+          $ref: "#/components/schemas/AmountString"
+        proof:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Sender's spending key: hash(email + password + currentSalt)"
+        next_commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Sender's next commitment: hash(hash(email + password + nextSalt))"
+        duration:
+          $ref: "#/components/schemas/DurationInt"
+        lockbox_commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Double-hashed one-time lockbox key for the recipient to claim"
+
+    InitializeVaultRequest:
+      type: object
+      required: [commitment, recoveryPk, ctKem, ct, tag, nonce]
+      properties:
+        commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Balance commitment (double-hashed credential key)"
+        recoveryPk:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "X25519 recovery public key (32 bytes, hex-encoded)"
+        ctKem:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "KEM ciphertext — ephemeral X25519 public key used for key encapsulation"
+        ct:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "AES-GCM ciphertext of the 32-byte padded password"
+        tag:
+          $ref: "#/components/schemas/Bytes16Hex"
+          description: "16-byte AES-GCM authentication tag"
+        nonce:
+          $ref: "#/components/schemas/Bytes12Hex"
+          description: "12-byte AES-GCM nonce (must be unique per encryption)"
+
+    ChangeRecoveryPasswordRequest:
+      type: object
+      required: [proof, new_commitment, ctKem, ct, tag, nonce]
+      properties:
+        proof:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Current spending key: hash(email + currentPassword + currentSalt)"
+        new_commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "New balance commitment after password change"
+        ctKem:
+          $ref: "#/components/schemas/Bytes32Hex"
+        ct:
+          $ref: "#/components/schemas/Bytes32Hex"
+        tag:
+          $ref: "#/components/schemas/Bytes16Hex"
+        nonce:
+          $ref: "#/components/schemas/Bytes12Hex"
+
+    RecoveryPkRequest:
+      type: object
+      required: [recoveryPk]
+      properties:
+        recoveryPk:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "X25519 recovery public key"
+
+    BundleUuidRequest:
+      type: object
+      required: [bundle_uuid]
+      properties:
+        bundle_uuid:
+          type: string
+          format: uuid
+          description: "UUID of the Red Pocket bundle"
+          example: "16749e1f-4658-4772-aff9-8c93cdf1e538"
+
+    CreateBundleRequest:
+      type: object
+      required: [token, amount, quantity, proof, next_commitment, client_request_id]
+      properties:
+        token:
+          $ref: "#/components/schemas/TokenAddress"
+        amount:
+          $ref: "#/components/schemas/AmountString"
+          description: "Total amount to distribute across all slots"
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: "Number of claim slots to create"
+          example: 10
+        proof:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Sender's spending key: hash(email + password + currentSalt)"
+        next_commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Sender's next commitment: hash(hash(email + password + nextSalt))"
+        message:
+          type: string
+          description: "Optional message to display to recipients (supports Unicode/emoji)"
+          example: "Happy New Year! 🧧"
+        duration:
+          $ref: "#/components/schemas/DurationInt"
+          description: "Seconds until unclaimed slots can be reclaimed. Default: 86400 (24h)"
+        client_request_id:
+          type: string
+          format: uuid
+          description: "Unique UUID v4 for idempotency. Retrying with same ID returns original result."
+          example: "550e8400-e29b-41d4-a716-446655440000"
+
+    ClaimBundleRequest:
+      type: object
+      required: [bundle_uuid, salt, commitment, username]
+      properties:
+        bundle_uuid:
+          type: string
+          format: uuid
+          example: "16749e1f-4658-4772-aff9-8c93cdf1e538"
+        salt:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Claimant's identity salt: hash(email + password)"
+        commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Claimant's balance commitment"
+        username:
+          type: string
+          description: "PingMe username of the claimant. Each username can only claim once per bundle."
+          example: "alice"
+
+    GlobalsResponse:
+      type: object
+      properties:
+        GLOBAL_SALT:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "Contract-wide salt mixed into all hash operations"
+        MIN_AMOUNT:
+          type: integer
+          description: "Minimum transfer amount in token base units (e.g. 100000 = $0.10 USDC)"
+          example: 100000
+        MIN_DURATION:
+          type: integer
+          description: "Minimum lockbox duration in seconds"
+          example: 60
+        COMMIT_DURATION:
+          type: integer
+          description: "Commit–reveal window in blocks (~24s on Monad)"
+          example: 60
+        COMMIT_STAKE:
+          type: string
+          description: "Stake per commit in wei (refunded on success)"
+          example: "100000000000000000"
+        tokens:
+          type: array
+          items:
+            $ref: "#/components/schemas/AddressHex"
+          description: "List of supported ERC-20 token contract addresses"
+
+    HasSaltResponse:
+      type: object
+      properties:
+        has_salt:
+          type: boolean
+          example: false
+          description: "True if the identity salt is registered on-chain"
+
+    HasBalanceResponse:
+      type: object
+      properties:
+        has_balance:
+          type: boolean
+          example: false
+          description: "True if a balance record exists for this commitment"
+
+    CurrentSaltResponse:
+      type: object
+      properties:
+        current_salt:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "The current evolved salt after all iterations"
+        iteration:
+          type: integer
+          description: "Number of times the salt has been advanced"
+          example: 1
+
+    BalanceResponse:
+      type: object
+      properties:
+        balances:
+          type: object
+          additionalProperties:
+            type: string
+          description: "Map of token address → balance amount string"
+          example:
+            "0x754704Bc059F8C67012fEd69BC8A327a5aafb603": "5000000"
+        update_time:
+          type: integer
+          format: int64
+          description: "Unix timestamp of last balance update"
+          example: 1710000000
+
+    EventsResponse:
+      type: object
+      properties:
+        commitment:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "The queried commitment (echoed back)"
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/EventEntry"
+
+    EventEntry:
+      type: object
+      properties:
+        action:
+          type: string
+          description: "Action type from the Action enum"
+          example: "Withdraw"
+        token:
+          $ref: "#/components/schemas/AddressHex"
+        amount:
+          $ref: "#/components/schemas/AmountString"
+        timestamp:
+          type: integer
+          format: int64
+          example: 1710000000
+        tx_hash:
+          type: string
+          pattern: "^0x[0-9a-fA-F]{64}$"
+          example: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    ForwarderResponse:
+      type: object
+      properties:
+        forwarder:
+          $ref: "#/components/schemas/AddressHex"
+          description: "EIP-1167 clone address of the Forwarder contract for this commitment"
+
+    ForwarderBalanceResponse:
+      type: object
+      properties:
+        balances:
+          type: object
+          additionalProperties:
+            type: string
+          description: "Map of token address → balance amount string"
+          example:
+            "0x754704Bc059F8C67012fEd69BC8A327a5aafb603": "1000000"
+
+    LockboxResponse:
+      type: object
+      properties:
+        amount:
+          $ref: "#/components/schemas/AmountString"
+        token:
+          $ref: "#/components/schemas/AddressHex"
+        sender:
+          $ref: "#/components/schemas/AddressHex"
+        create_time:
+          type: integer
+          format: int64
+          example: 1710000000
+        unlock_time:
+          type: integer
+          format: int64
+          example: 1710003600
+        status:
+          type: string
+          enum: [Open, Claimed, Reclaimed]
+          example: "Open"
+
+    CommitStateResponse:
+      type: object
+      properties:
+        commit_state:
+          type: integer
+          enum: [0, 1, 2]
+          description: |
+            - `0` = Open: No active commits. Safe to proceed.
+            - `1` = Valid: All hashes have a valid active commit from this caller.
+            - `2` = Invalid: Blocked by another caller or partial state.
+          example: 0
+
+    TxResponse:
+      type: object
+      properties:
+        tx_hash:
+          type: string
+          pattern: "^0x[0-9a-fA-F]{64}$"
+          description: "On-chain transaction hash"
+          example: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        status:
+          type: string
+          enum: [success]
+          example: "success"
+
+    VaultRecordResponse:
+      type: object
+      properties:
+        ctKem:
+          $ref: "#/components/schemas/Bytes32Hex"
+        ct:
+          $ref: "#/components/schemas/Bytes32Hex"
+        tag:
+          $ref: "#/components/schemas/Bytes16Hex"
+        nonce:
+          $ref: "#/components/schemas/Bytes12Hex"
+        version:
+          type: integer
+          description: "Strictly increasing version number"
+          example: 1
+
+    RecoveryPkResponse:
+      type: object
+      properties:
+        recoveryPk:
+          $ref: "#/components/schemas/Bytes32Hex"
+          description: "X25519 recovery public key bound to this commitment"
+
+    CreateBundleResponse:
+      type: object
+      properties:
+        bundle_uuid:
+          type: string
+          format: uuid
+          description: "UUID of the newly created bundle. Share this with recipients."
+          example: "16749e1f-4658-4772-aff9-8c93cdf1e538"
+        tx_hash:
+          type: string
+          pattern: "^0x[0-9a-fA-F]{64}$"
+          description: "On-chain transaction hash"
+          example: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        status:
+          type: string
+          enum: [success]
+          example: "success"
+
+    BundleStatusResponse:
+      type: object
+      properties:
+        state:
+          type: string
+          description: |
+            Bundle lifecycle state:
+            - `"T"` = Active / Time-locked (open for claiming)
+            - `"C"` = Fully claimed
+            - `"R"` = Reclaimed by sender
+          example: "T"
+        token:
+          $ref: "#/components/schemas/AddressHex"
+          description: "ERC-20 token contract address for this bundle"
+        quantity:
+          type: integer
+          description: "Total number of lockbox slots in the bundle"
+          example: 10
+        message:
+          type: string
+          description: "Optional message from the sender (supports Unicode/emoji)"
+          example: "Happy New Year! 🧧"
+        unlock_time:
+          type: integer
+          format: int64
+          description: "Unix timestamp after which unclaimed slots can be reclaimed"
+          example: 1771294878
+        claimed:
+          type: array
+          description: "List of claim records for slots already claimed"
+          items:
+            type: object
+            properties:
+              username:
+                type: string
+                example: "alice"
+              amount:
+                $ref: "#/components/schemas/AmountString"
+              claimed_at:
+                type: integer
+                format: int64
+                example: 1710000000
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          description: |
+            Error message. For contract reverts, format is:
+            `"Transaction failed: ('0xERROR_SELECTOR', '0xERROR_SELECTOR')"`
+
+            Common revert selectors:
+            - `0xc06789fa` = `InvalidCommitment`
+            - `0x09525cf0` = `SaltNotFound`
+            - `0xc5dc4a3f` = `LockboxNotFound`
+            - `0x6f8e9c2b` = `LockboxNotOpen`
+            - `0x57f0538e` = `BalanceNotFound`
+            - `0x4c69a2a0` = `BalanceInsufficient`
+            - `0x3c6b4b28` = `MinAmount`
+            - `0x5a6f3f1e` = `MinDuration`
+          example: "Transaction failed: ('0xc5dc4a3f', '0xc5dc4a3f')"
+
+  responses:
+    BadRequest:
+      description: "Bad request — missing or invalid parameter"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    InternalError:
+      description: "Internal server error or contract revert"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    AdminPaused:
+      description: "Service unavailable — contract is paused by admin (`AdminPaused`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    SaltNotFound:
+      description: "Identity salt not found on-chain (`SaltNotFound`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    BalanceNotFound:
+      description: "Balance not found for commitment (`BalanceNotFound`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    LockboxNotFound:
+      description: "Lockbox not found (`LockboxNotFound`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    LockboxNotOpen:
+      description: "Lockbox is not in Open state — already claimed or reclaimed (`LockboxNotOpen`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    LockboxExpired:
+      description: "Lockbox has expired and can no longer be claimed (`LockboxExpired`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ForwarderNotFound:
+      description: "Forwarder contract not found for this commitment (`ForwarderNotFound`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    InvalidCommitment:
+      description: "Commitment is not registered or has been superseded (`InvalidCommitment`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    InsufficientBalance:
+      description: "Balance is insufficient for the requested amount (`BalanceInsufficient`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    MinAmount:
+      description: "Amount is below the minimum threshold (`MinAmount`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    SaltOrBalanceConflict:
+      description: "Salt or balance already exists for the new commitment (`SaltAlreadyExists` / `BalanceAlreadyExists`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    VaultNotFound:
+      description: "Recovery vault not found (`VaultNotFound`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    VaultConflict:
+      description: "Recovery vault already exists for this commitment (`KeyAlreadyBound` / `CommitmentAlreadyExists`)"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    BundleNotFound:
+      description: "Red Pocket bundle not found"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    BundleConflict:
+      description: "Username has already claimed a slot from this bundle"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
